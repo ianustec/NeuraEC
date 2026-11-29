@@ -134,7 +134,13 @@ def run_cycle(
                 say(f"mailbox {mailbox.mailbox_id}: classifying unread")
                 with box.adapter:
                     from neuraec.constants import CYCLE_MAIL_LIMIT
+                    from neuraec.maintenance import backfill_ignored
 
+                    try:
+                        with clf.state.lock():
+                            backfill_ignored(mailbox, box.adapter, clf, now=now, say=say)
+                    except Exception as exc:
+                        say(f"error {mailbox.mailbox_id}: could not read unread mail for the ignored signal: {exc}")
                     labeled = predict_unseen(
                         mailbox,
                         box.adapter,

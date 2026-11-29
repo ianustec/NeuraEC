@@ -373,6 +373,19 @@ class ImapAdapter(Adapter):
                 found[uid] = rec
         return found
 
+    def fetch_unread_by_message_id(self, folder: str, message_ids: set[str]) -> list[EmailRecord] | None:
+        from imap_tools import AND
+
+        if not message_ids:
+            return []
+        index = self._message_id_index(folder)
+        mb = self._mb()
+        unseen = set(mb.uids(AND(seen=False)))
+        hits = [uid for key, uid in index.items() if key in message_ids and uid in unseen]
+        if not hits:
+            return []
+        return self._iter_folder(folder, uid_list=hits, headers_only=False, bulk=50, strict=True)
+
     def fetch_by_message_id(self, message_id: str) -> EmailRecord | None:
         from imap_tools import AND, Header
 

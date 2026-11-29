@@ -52,6 +52,11 @@ class Adapter(ABC):
     def fetch_by_message_id(self, message_id: str) -> EmailRecord | None:
         return None
 
+    def fetch_unread_by_message_id(self, folder: str, message_ids: set[str]) -> list[EmailRecord] | None:
+        """Complete records of the unread mail in `folder` whose canonical Message-ID is
+        in `message_ids`. None when the provider cannot do it cheaply."""
+        return None
+
     def probe(self, items: Sequence[ProbeItem], labels: Sequence[str]) -> dict[str, EmailRecord] | None:
         """Fast path: where open mail sits today, looking only at priority folders.
 

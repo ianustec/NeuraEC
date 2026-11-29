@@ -196,3 +196,25 @@ def test_replay_bench_runs_on_a_registry(tmp_path, encoder):
     assert report.n_predictions == 4
     assert report.counts["corr"] == report.recorded["corr"]
     assert any("today's code" in line for line in report.lines())
+
+
+def test_backfill_learns_old_unread_mail_once(tmp_path, encoder):
+    from neuraec.maintenance import backfill_ignored
+
+    data = tmp_path / "data"
+    mb = mailbox("u", N=4)
+    clf = build_classifier(mb, encoder, data)
+    adapter = FakeAdapter([_unread(str(i), user_id="u", from_addr=f"n{i}@promo.example") for i in range(3)])
+    predict_unseen(mb, adapter, clf, now=T0)
+    adapter.messages["2"].is_seen = True  # read: not ignored
+
+    now = T0 + timedelta(days=20)
+    assert backfill_ignored(mb, adapter, clf, now=now) == 2
+    for uid in ("0", "1"):
+        item = clf.state.get(uid)
+        assert item["source"] == "ignored"
+        assert item["ts"].startswith((T0 + timedelta(days=IGNORED_AFTER_DAYS)).date().isoformat())
+        assert clf.registry.get(uid)["user_action"] == "ignored"
+    assert clf.state.get("2") is None
+    assert backfill_ignored(mb, adapter, clf, now=now) == 0  # once
+    assert clf.state.senders["kind:*"].n == 2

@@ -70,6 +70,15 @@ class FakeAdapter(Adapter):
                 return rec
         return None
 
+    def fetch_unread_by_message_id(self, folder: str, message_ids: set[str]) -> list[EmailRecord] | None:
+        from neuraec.adapters.parse import canonical_message_id
+
+        return [
+            rec
+            for rec in self.messages.values()
+            if rec.folder == folder and not rec.is_seen and canonical_message_id(rec.message_id) in message_ids
+        ]
+
     def probe(self, items: Sequence[ProbeItem], labels: Sequence[str]) -> dict[str, EmailRecord] | None:
         self.probe_calls += 1
         wanted = set(labels)
