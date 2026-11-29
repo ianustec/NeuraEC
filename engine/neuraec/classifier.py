@@ -96,7 +96,10 @@ class Classifier:
         now = now or utcnow()
         if e is None:
             e = self.encode_record(rec)
-        P, parts = self.distribution(rec, now=now, e=e)
+        s = struttura(rec, self.mailbox)
+        r = relazione(rec, self.mailbox, self.state.replied_to)
+        parts = self.parts(rec, e, s, r, now)
+        P = combine(parts, self.state.N)
         rank = argmax_rank(P)
         u = expected_u(P, self.state.N)
         stage = max(STAGE_ORDER, key=lambda name: parts[name][1])
@@ -128,6 +131,9 @@ class Classifier:
                 model_version=self.model_version,
                 written_label=self.mailbox.label_for_rank(rank),
                 written_at=now,
+                e=e,
+                s=s,
+                r=r,
             )
         return pred
 

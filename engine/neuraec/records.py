@@ -158,7 +158,8 @@ class MailboxConfig:
         """Folder for the internal rank. With order=asc, rank 0 lands on the last label."""
         from neuraec.ordinal import rank_to_label
 
-        slot = rank_to_label(int(rank), self.N, self.order)
+        rank = min(max(int(rank), 0), self.N - 1)
+        slot = rank_to_label(rank, self.N, self.order)
         for lab in self.labels:
             if lab.rank == slot:
                 return lab.provider_label
@@ -261,5 +262,6 @@ class NightlyReport:
     n_expired: int = 0
     n_deleted: int = 0
     n_unread: int = 0
+    n_ignored: int = 0
     n_predicted: int = 0
     kpi: dict = field(default_factory=dict)

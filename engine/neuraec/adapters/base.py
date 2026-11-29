@@ -21,6 +21,10 @@ def label_names(labels: Sequence[LabelMap | str]) -> list[str]:
 class Adapter(ABC):
     """Boundary to the provider. Produces EmailRecord; does not touch user state."""
 
+    # True when moving a message gives it a new uid (IMAP). Then a uid that is still
+    # unread in the inbox was never moved, whatever the registry says.
+    uid_changes_on_move: bool = False
+
     def fetch_unseen(self, *, limit: int | None = None, skip_uids: set[str] | None = None) -> list[EmailRecord]:
         raise NotImplementedError
 

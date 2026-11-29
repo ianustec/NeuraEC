@@ -42,10 +42,13 @@ void main() {
     final home = await Directory.systemTemp.createTemp('neura-interval');
     final engine = NeuraEngine(home: home);
     expect(await engine.loadIntervalMinutes(), 5);
+    expect(await engine.loadServiceOn(), isFalse);
+    await engine.saveServiceOn(true);
     await engine.saveNotificationsOn(true);
     await engine.saveIntervalMinutes(1);
     expect(await engine.loadIntervalMinutes(), 1);
     expect(await engine.loadNotificationsOn(), isTrue);
+    expect(await engine.loadServiceOn(), isTrue);
     await engine.saveIntervalMinutes(15);
     expect(await engine.loadIntervalMinutes(), 15);
     await engine.saveIntervalMinutes(9);

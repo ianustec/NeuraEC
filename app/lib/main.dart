@@ -186,11 +186,13 @@ class _NeuraHomeState extends State<NeuraHome> {
     await _refreshLinked();
     final notify = await _engine.loadNotificationsOn();
     final every = await _engine.loadIntervalMinutes();
+    final serviceOn = await _engine.loadServiceOn();
     if (!mounted) return;
     setState(() {
       _notifyOn = notify;
       _everyMinutes = every;
     });
+    if (serviceOn && !_serviceOn) _toggleService(true, remember: false);
     if (notify) {
       final allowed = await _notifier.ensurePermission();
       if (!mounted) return;
@@ -714,13 +716,14 @@ class _NeuraHomeState extends State<NeuraHome> {
     await _engine.saveIntervalMinutes(minutes);
   }
 
-  void _toggleService(bool on) {
+  void _toggleService(bool on, {bool remember = true}) {
     setState(() => _serviceOn = on);
     _timer?.cancel();
     if (on) {
       _timer = Timer.periodic(const Duration(seconds: 15), (_) => _tick());
     }
     _pushMenuStats();
+    if (remember) unawaited(_engine.saveServiceOn(on));
   }
 
   Future<void> _announce() async {

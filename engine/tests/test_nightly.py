@@ -463,3 +463,70 @@ def test_imap_message_to_record_extracts_dagger_fields():
     assert flags_seen_answered(("\\Seen",)) == (True, False)
     assert snippet_from_parts("plain " * 300, "<b>x</b>").startswith("plain")
     assert len(snippet_from_parts("plain " * 300, "")) <= 1000
+
+
+class _FlakyMove(FakeAdapter):
+    """Fails the move of the uids in `broken`, like a server that refuses the folder."""
+
+    def __init__(self, records, broken):
+        super().__init__(records)
+        self.broken = set(broken)
+
+    def write_label(self, uid: str, provider_label: str) -> None:
+        if uid in self.broken:
+            raise RuntimeError("NO [OVERQUOTA]")
+        super().write_label(uid, provider_label)
+
+
+def _unread(uid: str) -> EmailRecord:
+    rec = make_email(uid, "other", from_addr=f"{uid}@x.it")
+    rec.is_seen = False
+    rec.folder = "INBOX"
+    return rec
+
+
+def test_failed_move_leaves_no_row_and_the_pass_goes_on(tmp_path: Path, encoder):
+    clf = _clf(tmp_path, encoder)
+    adapter = _FlakyMove([_unread("1"), _unread("2"), _unread("3")], broken={"1"})
+    errors: list[str] = []
+    out = predict_unseen(clf.mailbox, adapter, clf, on_error=errors.append)
+    assert [rec.uid for rec, _ in out] == ["2", "3"]
+    assert len(errors) == 1 and "1" in errors[0]
+    assert clf.registry.get("1") is None
+    # once the server accepts the move, the mail is classified on the next pass
+    adapter.broken.clear()
+    again = predict_unseen(clf.mailbox, adapter, clf)
+    assert [rec.uid for rec, _ in again] == ["1"]
+    assert adapter.messages["1"].folder == clf.mailbox.label_for_rank(again[0][1].rank)
+
+
+def test_failed_move_without_on_error_raises_and_leaves_no_row(tmp_path: Path, encoder):
+    import pytest
+
+    clf = _clf(tmp_path, encoder)
+    adapter = _FlakyMove([_unread("1")], broken={"1"})
+    with pytest.raises(RuntimeError):
+        predict_unseen(clf.mailbox, adapter, clf)
+    assert clf.registry.get("1") is None
+
+
+def test_imap_mail_marked_deleted_but_still_unread_in_inbox_is_classified_again(tmp_path: Path, encoder):
+    """A move that failed before the fix left a row; the night then called it deleted."""
+    clf = _clf(tmp_path, encoder)
+    rec = _unread("7")
+    t0 = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clf.registry.insert_prediction(
+        uid="7", message_id=rec.message_id, thread_key=rec.thread_key, from_addr=rec.from_addr,
+        received_at=rec.received_at, e_hash="x", pred_rank=0, pred_u=0.0, pred_conf=0.1,
+        stage="prior", model_version="old", written_label="P0", written_at=t0,
+    )
+    clf.registry.resolve("7", user_action="deleted", final_rank=None, status="resolved", now=t0)
+
+    labels_box = FakeAdapter([rec])  # uid survives a move: the row is trusted
+    assert predict_unseen(clf.mailbox, labels_box, clf) == []
+
+    imap_box = FakeAdapter([rec])
+    imap_box.uid_changes_on_move = True  # IMAP: same uid in the inbox means never moved
+    out = predict_unseen(clf.mailbox, imap_box, clf)
+    assert [r.uid for r, _ in out] == ["7"]
+    assert clf.registry.get("7")["status"] == "open"

@@ -21,6 +21,8 @@ hidden += [
     "neuraec.adapters.fake",
     "neuraec.auth_flow",
     "neuraec.oauth_store",
+    "neuraec.maintenance",
+    "neuraec.bench.replay",
     "googleapiclient",
     "googleapiclient.discovery",
     "google.oauth2.credentials",

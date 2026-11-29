@@ -98,6 +98,30 @@ class NeuraEngine {
     await serviceFile.writeAsString('${const JsonEncoder.withIndent('  ').convert(current)}\n');
   }
 
+  /// Whether classification was running when the app last changed it.
+  /// The app starts it again at launch, so a restart does not leave mail unsorted.
+  Future<bool> loadServiceOn() async {
+    if (!serviceFile.existsSync()) return false;
+    try {
+      final json = jsonDecode(await serviceFile.readAsString());
+      if (json is Map && json['service_on'] is bool) return json['service_on'] as bool;
+    } catch (_) {}
+    return false;
+  }
+
+  Future<void> saveServiceOn(bool on) async {
+    await ensureLayout();
+    Map<String, dynamic> current = {};
+    if (serviceFile.existsSync()) {
+      try {
+        final json = jsonDecode(await serviceFile.readAsString());
+        if (json is Map<String, dynamic>) current = json;
+      } catch (_) {}
+    }
+    current['service_on'] = on;
+    await serviceFile.writeAsString('${const JsonEncoder.withIndent('  ').convert(current)}\n');
+  }
+
   static const intervalChoices = [1, 5, 15];
 
   Future<int> loadIntervalMinutes() async {

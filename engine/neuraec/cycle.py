@@ -71,8 +71,14 @@ def build_classifier(
     encoder: Encoder,
     data_root: Path,
     prior_net=None,
+    say: Callable[[str], None] | None = None,
 ) -> Classifier:
-    """State and registry for this mailbox. Uses the encoder it is given; it does not create another."""
+    """State and registry for this mailbox. Uses the encoder it is given; it does not create another.
+
+    The state is first brought in line with the mailbox (maintenance.prepare_state).
+    """
+    from neuraec.maintenance import prepare_state
+
     user_root = Path(data_root) / "users" / mailbox.user_id
     box_root = Path(data_root) / "mailboxes" / mailbox.mailbox_id
     state = UserState(
@@ -84,6 +90,8 @@ def build_classifier(
         encoder_name=encoder.name,
     )
     registry = Registry(box_root / "pred.sqlite")
+    with state.lock():
+        prepare_state(mailbox, state, registry, Path(data_root), say=say)
     return Classifier(mailbox, state, encoder, registry, prior_net=prior_net)
 
 
@@ -122,12 +130,18 @@ def run_cycle(
         root = Path(data_root) / "users" / mailbox.user_id
         try:
             with user_dir_lock(root):
-                clf = build_classifier(mailbox, encoder, data_root, prior_net=prior_net)
+                clf = build_classifier(mailbox, encoder, data_root, prior_net=prior_net, say=say)
                 say(f"mailbox {mailbox.mailbox_id}: classifying unread")
                 with box.adapter:
                     from neuraec.constants import CYCLE_MAIL_LIMIT
 
-                    labeled = predict_unseen(mailbox, box.adapter, clf, now=now)
+                    labeled = predict_unseen(
+                        mailbox,
+                        box.adapter,
+                        clf,
+                        now=now,
+                        on_error=lambda message: say(f"error {mailbox.mailbox_id}: {message}"),
+                    )
                     if len(labeled) >= CYCLE_MAIL_LIMIT:
                         say(f"labeled: {len(labeled)}, stopped at {CYCLE_MAIL_LIMIT}")
                     else:
@@ -166,7 +180,7 @@ def run_cycle(
                                 f"mailbox {mailbox.mailbox_id}: observed {report.n_observed}, "
                                 f"corrections {report.n_corr}, confirmations {report.n_conf}, "
                                 f"replies {report.n_replied}, deleted {report.n_deleted}, "
-                                f"still unread {report.n_unread}"
+                                f"still unread {report.n_unread} (learned as ignored {report.n_ignored})"
                             )
                 row = {
                     "mailbox_id": mailbox.mailbox_id,

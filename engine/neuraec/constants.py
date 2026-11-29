@@ -27,11 +27,20 @@ PRIOR_COLD_MASS = 5.0
 PRIOR_LAPLACE = 0.5
 PRIOR_GAUSS_SIGMA = 0.2
 PRIOR_TILT_BETA = 4.0
+# prior per tipo di recapito (features.delivery_kind): p = (m_kind + κ·p_tutti) / (n_kind + κ),
+# c = CONF_PRIOR + (CONF_PRIOR_KIND_MAX − CONF_PRIOR) · (1 − exp(−n_kind / KIND_N_SCALE)) · max p
+PRIOR_KIND_KAPPA = 2.0
+KIND_N_SCALE = 8.0
+CONF_PRIOR_KIND_MAX = 0.45
 
 WEIGHT_CORR = 1.0
 WEIGHT_MANUAL = 1.0
 WEIGHT_REPLIED = 0.5
 WEIGHT_CONF = 0.2
+# Mail left unread in its priority folder for IGNORED_AFTER_DAYS: weak evidence that it
+# was not more urgent than written. The only signal that points down.
+WEIGHT_IGNORED = 0.2
+IGNORED_AFTER_DAYS = 7
 CONF_PER_SENDER_WEEK = 3
 
 HALF_LIFE_DAYS = 90.0

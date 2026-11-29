@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -14,6 +15,9 @@ from neuraec.adapters.parse import (
     snippet_from_parts,
 )
 from neuraec.records import EmailRecord, LabelMap, folders_match, normalize_addr
+
+_UID_RE = re.compile(r"UID (\d+)")
+_MID_RE = re.compile(r"message-id:\s*(<[^>]+>|\S+)", re.IGNORECASE)
 
 SENT_FOLDER_NAMES = {
     "sent",
@@ -100,6 +104,8 @@ def message_to_record(msg: Any, folder: str) -> EmailRecord:
 class ImapAdapter(Adapter):
     """Adapter IMAP con imap-tools. UID originale come chiave; dopo MOVE si cerca per Message-ID."""
 
+    uid_changes_on_move = True
+
     def __init__(
         self,
         host: str,
@@ -163,11 +169,13 @@ class ImapAdapter(Adapter):
     def _remember(self, rec: EmailRecord) -> None:
         self._index[rec.uid] = (rec.folder, rec.message_id)
 
-    def _list_folders(self) -> list[str]:
+    def _list_folders(self, *, strict: bool = False) -> list[str]:
         names: list[str] = []
         try:
             infos = self._mb().folder.list()
         except Exception:
+            if strict:
+                raise
             infos = []
         for info in infos:
             flags = {str(f).lstrip("\\").lower() for f in (getattr(info, "flags", ()) or ())}
@@ -208,13 +216,19 @@ class ImapAdapter(Adapter):
         bulk: bool | int = False,
         limit: int | None = None,
         skip_uids: set[str] | None = None,
+        strict: bool = False,
     ) -> list[EmailRecord]:
+        """Read one folder. strict raises on a server or network error instead of
+        returning what was read so far: the nightly step must not take a dropped
+        connection for mail that was deleted."""
         from imap_tools import AND
 
         mb = self._mb()
         try:
             mb.folder.set(folder)
         except Exception:
+            if strict:
+                raise
             return []
         kwargs: dict[str, Any] = {"mark_seen": False, "headers_only": headers_only, "bulk": bulk}
         if uid_list:
@@ -233,6 +247,8 @@ class ImapAdapter(Adapter):
                 if limit is not None and len(out) >= limit:
                     break
         except Exception:
+            if strict:
+                raise
             return out
         return out
 
@@ -253,6 +269,13 @@ class ImapAdapter(Adapter):
         *,
         message_ids: dict[str, str] | None = None,
     ) -> dict[str, EmailRecord]:
+        """Where each written uid sits today. Raises on a server error.
+
+        UIDs belong to one folder: a uid is trusted only in the folder it was
+        written from, and only when its Message-ID matches. Anywhere else the mail
+        is found by Message-ID, because a move gives it a new uid.
+        """
+        message_ids = message_ids or {}
         found: dict[str, EmailRecord] = {}
         pending = [uid for uid in uids if uid]
         by_folder: dict[str, list[str]] = {}
@@ -260,14 +283,66 @@ class ImapAdapter(Adapter):
             folder, _mid = self._index.get(uid, (self.inbox, ""))
             by_folder.setdefault(folder, []).append(uid)
         for folder, group in by_folder.items():
-            for rec in self._iter_folder(folder, uid_list=group, headers_only=False):
-                if rec.uid in group:
-                    found[rec.uid] = rec
+            for rec in self._iter_folder(folder, uid_list=group, headers_only=False, strict=True):
+                if rec.uid not in group:
+                    continue
+                want = message_ids.get(rec.uid)
+                if want and canonical_message_id(want) != canonical_message_id(rec.message_id):
+                    continue
+                found[rec.uid] = rec
         missing = [uid for uid in pending if uid not in found]
         if missing:
-            for rec in self._search_missing(missing, message_ids or {}):
+            for rec in self._search_missing(missing, message_ids):
                 found[rec.uid] = rec
         return found
+
+    def _message_id_index(self, folder: str) -> dict[str, str]:
+        """Canonical Message-ID → current uid for one folder, one headers-only fetch."""
+        mb = self._mb()
+        mb.folder.set(folder)
+        typ, data = mb.client.uid("fetch", "1:*", "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        if typ != "OK":
+            raise RuntimeError(f"fetch Message-ID in {folder}: {typ}")
+        out: dict[str, str] = {}
+        for part in data or []:
+            if not isinstance(part, tuple) or len(part) < 2:
+                continue
+            head = part[0].decode(errors="ignore") if isinstance(part[0], bytes) else str(part[0])
+            body = part[1].decode(errors="ignore") if isinstance(part[1], bytes) else str(part[1])
+            m_uid = _UID_RE.search(head)
+            m_mid = _MID_RE.search(body)
+            if m_uid and m_mid:
+                key = canonical_message_id(m_mid.group(1))
+                if key:
+                    out.setdefault(key, m_uid.group(1))
+        return out
+
+    def _search_missing(self, uids: Sequence[str], message_ids: dict[str, str]) -> list[EmailRecord]:
+        """Mail no longer at its written uid, found by Message-ID in every folder."""
+        wanted: dict[str, str] = {}
+        for uid in uids:
+            key = canonical_message_id(message_ids.get(uid) or "")
+            if key:
+                wanted[key] = uid
+        if not wanted:
+            return []
+        out: list[EmailRecord] = []
+        for folder in self._list_folders(strict=True):
+            if not wanted:
+                break
+            index = self._message_id_index(folder)
+            hits = {index[key]: uid for key, uid in wanted.items() if key in index}
+            if not hits:
+                continue
+            for rec in self._iter_folder(folder, uid_list=list(hits), headers_only=False, strict=True):
+                uid = hits.get(rec.uid)
+                if uid is None:
+                    continue
+                wanted.pop(canonical_message_id(rec.message_id), None)
+                rec.uid = uid
+                self._remember(rec)
+                out.append(rec)
+        return out
 
     def probe(self, items: Sequence[ProbeItem], labels: Sequence[str]) -> dict[str, EmailRecord] | None:
         """One headers-only read per priority folder, matched by Message-ID.
@@ -320,75 +395,42 @@ class ImapAdapter(Adapter):
                     return recs[0]
         return None
 
-    def _search_missing(self, uids: Sequence[str], message_ids: dict[str, str]) -> list[EmailRecord]:
-        from imap_tools import AND, Header
-
-        out: list[EmailRecord] = []
-        have: set[str] = set()
-        folders = self._list_folders()
-        for folder in folders:
-            still = [uid for uid in uids if uid not in have]
-            if still:
-                for rec in self._iter_folder(folder, uid_list=still, headers_only=False):
-                    if rec.uid in still:
-                        out.append(rec)
-                        have.add(rec.uid)
-            for uid in [u for u in uids if u not in have]:
-                mid = message_ids.get(uid) or ""
-                if not mid:
-                    continue
-                try:
-                    recs = self._iter_folder(
-                        folder,
-                        criteria=AND(header=Header("Message-ID", mid)),
-                        headers_only=False,
-                    )
-                except Exception:
-                    recs = []
-                if recs:
-                    rec = recs[0]
-                    rec.uid = uid
-                    self._remember(rec)
-                    out.append(rec)
-                    have.add(uid)
-            if len(have) >= len(uids):
-                break
-        return out
-
     def write_label(self, uid: str, provider_label: str) -> None:
+        """Move the mail written as `uid`. Outside its own folder the uid means
+        another message, so there the mail is found by Message-ID and moved with
+        the uid it has in that folder."""
         mb = self._mb()
         folder, message_id = self._index.get(uid, (self.inbox, ""))
-        located = folder
-        if not self._uid_in_folder(folder, uid):
-            located = self._locate_uid(uid, message_id)
+        located = self._locate(folder, uid, message_id)
         if located is None:
             raise KeyError(uid)
-        if folders_match(located, provider_label):
+        where, current_uid = located
+        if folders_match(where, provider_label):
             self._index[uid] = (provider_label, message_id)
             return
-        mb.folder.set(located)
-        mb.move(uid, provider_label)
+        mb.folder.set(where)
+        mb.move(current_uid, provider_label)
         self._index[uid] = (provider_label, message_id)
 
-    def _uid_in_folder(self, folder: str, uid: str) -> bool:
+    def _uid_in_folder(self, folder: str, uid: str, message_id: str = "") -> bool:
         recs = self._iter_folder(folder, uid_list=[uid], headers_only=True)
-        return any(r.uid == uid for r in recs)
+        want = canonical_message_id(message_id)
+        return any(r.uid == uid and (not want or canonical_message_id(r.message_id) == want) for r in recs)
 
-    def _locate_uid(self, uid: str, message_id: str) -> str | None:
-        for folder in self._list_folders():
-            if self._uid_in_folder(folder, uid):
-                return folder
-        if message_id:
-            from imap_tools import AND, Header
-
-            for folder in self._list_folders():
-                recs = self._iter_folder(
-                    folder,
-                    criteria=AND(header=Header("Message-ID", message_id)),
-                    headers_only=True,
-                )
-                if recs:
-                    return folder
+    def _locate(self, folder: str, uid: str, message_id: str) -> tuple[str, str] | None:
+        """(folder, uid in that folder) of the mail, or None."""
+        if self._uid_in_folder(folder, uid, message_id):
+            return folder, uid
+        want = canonical_message_id(message_id)
+        if not want:
+            return None
+        for name in self._list_folders():
+            try:
+                index = self._message_id_index(name)
+            except Exception:
+                continue
+            if want in index:
+                return name, index[want]
         return None
 
     def ensure_labels(self, labels: Sequence[LabelMap | str]) -> None:

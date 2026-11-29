@@ -4,13 +4,13 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 from neuraec.adapters.base import Adapter
 from neuraec.classifier import Classifier
-from neuraec.constants import OBSERVE_DELAY_HOURS, SENT_LOOKBACK_DAYS
+from neuraec.constants import IGNORED_AFTER_DAYS, OBSERVE_DELAY_HOURS, SENT_LOOKBACK_DAYS
 from neuraec.learn import observe
 from neuraec.records import EmailRecord, MailboxConfig, NightlyReport, Prediction, folders_match, utcnow
 from neuraec.registry import Registry
@@ -53,6 +53,7 @@ def compute_stats(registry: Registry) -> dict[str, Any]:
     n_replied = sum(1 for r in rows if r.get("user_action") == "replied")
     n_manual = sum(1 for r in rows if r.get("user_action") == "manual")
     n_deleted = sum(1 for r in rows if r.get("user_action") == "deleted")
+    n_ignored = sum(1 for r in rows if r.get("user_action") == "ignored")
     n_expired = sum(1 for r in rows if r.get("status") == "expired")
     labeled = [r for r in rows if r.get("user_action") in LABELED_ACTIONS]
     n_labeled = len(labeled)
@@ -89,6 +90,7 @@ def compute_stats(registry: Registry) -> dict[str, Any]:
         "n_replied": n_replied,
         "n_manual": n_manual,
         "n_deleted": n_deleted,
+        "n_ignored": n_ignored,
         "n_expired": n_expired,
         "n_labeled": n_labeled,
         "corrections_per_100": round(corr_per_100, 2),
@@ -115,10 +117,16 @@ def predict_unseen(
     clf: Classifier,
     *,
     now: datetime | None = None,
+    on_error: Callable[[str], None] | None = None,
 ) -> list[tuple[EmailRecord, Prediction]]:
-    """fetch_unseen → predict (open row) → write_label. User state is not observed."""
+    """fetch_unseen → predict (open row) → write_label. User state is not observed.
+
+    When write_label fails the row is dropped, so the next pass tries that mail again.
+    With on_error the failure is reported and the pass goes on with the other mail;
+    without it the error is raised.
+    """
     with clf.state.lock():
-        return _predict_unseen_locked(mailbox, adapter, clf, now=now)
+        return _predict_unseen_locked(mailbox, adapter, clf, now=now, on_error=on_error)
 
 
 def _predict_unseen_locked(
@@ -127,15 +135,19 @@ def _predict_unseen_locked(
     clf: Classifier,
     *,
     now: datetime | None = None,
+    on_error: Callable[[str], None] | None = None,
 ) -> list[tuple[EmailRecord, Prediction]]:
     from neuraec.constants import CYCLE_MAIL_LIMIT
 
     now = now or utcnow()
     out: list[tuple[EmailRecord, Prediction]] = []
-    known = clf.registry.uids() if clf.registry is not None else set()
+    # On IMAP a moved mail gets a new uid: a known uid still unread in the inbox was never
+    # moved (the move failed). A row resolved as deleted is then classified again.
+    retry_deleted = bool(getattr(adapter, "uid_changes_on_move", False))
+    known = clf.registry.uids(except_deleted=retry_deleted) if clf.registry is not None else set()
     for rec in adapter.fetch_unseen(limit=CYCLE_MAIL_LIMIT, skip_uids=known):
         # Already classified: with labels it stays in the inbox, so it must not be predicted or notified again.
-        if clf.registry is not None and clf.registry.get(rec.uid) is not None:
+        if clf.registry is not None and rec.uid in known:
             continue
         if mailbox.is_priority_folder(rec.folder or ""):
             continue
@@ -145,7 +157,15 @@ def _predict_unseen_locked(
             if row is not None and row.get("status") == "frozen":
                 continue
         label = mailbox.label_for_rank(pred.rank)
-        adapter.write_label(rec.uid, label)
+        try:
+            adapter.write_label(rec.uid, label)
+        except Exception as exc:
+            if clf.registry is not None:
+                clf.registry.forget(rec.uid)
+            if on_error is None:
+                raise
+            on_error(f"could not move {rec.uid} to {label}: {exc}")
+            continue
         rec.folder = label
         out.append((rec, pred))
         if len(out) >= CYCLE_MAIL_LIMIT:
@@ -293,7 +313,23 @@ def _apply_observation(
             return "conf"
         return "unread"
 
+    if row.get("user_action") is None and _age_days(row, now) >= IGNORED_AFTER_DAYS:
+        # Never opened: it was not more urgent than written. The most urgent rank
+        # steps down one, otherwise an ignored mail would confirm "urgent".
+        rank = min(pred_rank + 1, clf.state.N - 1) if pred_rank == 0 else pred_rank
+        if observe(clf, rec, rank, "ignored", now=now):
+            return "ignored"
+        if clf.registry is not None:
+            # over the weekly cap for this sender: do not try again every night
+            clf.registry.mark_ignored(uid)
     return "unread"
+
+
+def _age_days(row: dict[str, Any], now: datetime) -> float:
+    written = row.get("written_at")
+    if not written:
+        return 0.0
+    return (now - _parse_ts(written)).total_seconds() / 86400.0
 
 
 def _observe_replied(clf: Classifier, rec: EmailRecord, pred_rank: int, now: datetime) -> bool:
@@ -417,6 +453,9 @@ def _nightly_locked(
         elif kind == "deleted":
             report.n_deleted += 1
         elif kind == "unread":
+            report.n_unread += 1
+        elif kind == "ignored":
+            report.n_ignored += 1
             report.n_unread += 1
 
     since = now - timedelta(hours=OBSERVE_DELAY_HOURS)

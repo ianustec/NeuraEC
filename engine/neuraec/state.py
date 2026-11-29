@@ -13,6 +13,7 @@ import numpy as np
 
 from neuraec.constants import ENCODER_DIM, HALF_LIFE_DAYS, M_MAX
 from neuraec.ordinal import decay, remap_ranks
+from neuraec.features import delivery_kind
 from neuraec.records import domain_of, utcnow
 
 try:
@@ -222,6 +223,7 @@ class UserState:
             self.created_at = _fmt_ts(utcnow())
             self.last_nightly_at = None
             self.initialized_at = None
+            self.repairs: list[str] = []
             self.encoder_name = encoder_name
             self.encoder_dim = encoder_dim
             self.save()
@@ -240,6 +242,7 @@ class UserState:
         self.created_at = meta.get("created_at")
         self.last_nightly_at = meta.get("last_nightly_at")
         self.initialized_at = meta.get("initialized_at")
+        self.repairs = list(meta.get("repairs") or [])
         enc = meta.get("encoder") or {}
         self.encoder_name = enc.get("name", "fake-hash-384")
         self.encoder_dim = int(enc.get("dim") or ENCODER_DIM)
@@ -275,6 +278,7 @@ class UserState:
             "created_at": self.created_at,
             "last_nightly_at": self.last_nightly_at,
             "initialized_at": self.initialized_at,
+            "repairs": self.repairs,
             "encoder": {"name": self.encoder_name, "dim": self.encoder_dim},
         }
         (self.root / "state.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -313,10 +317,11 @@ class UserState:
         idx = self.index_of_uid(uid)
         return None if idx is None else self._items[idx]
 
-    def conf_count_week(self, from_addr: str, now: datetime) -> int:
+    def conf_count_week(self, from_addr: str, now: datetime, source: str = "conf") -> int:
+        """Weak observations of this sender in the last 7 days, for the per-sender cap."""
         count = 0
         for item in self._items:
-            if item.get("from_addr") != from_addr or item.get("source") != "conf":
+            if item.get("from_addr") != from_addr or item.get("source") != source:
                 continue
             if (now - _parse_ts(item["ts"])).total_seconds() <= 7 * 86400:
                 count += 1
@@ -388,6 +393,16 @@ class UserState:
         self._vectors = np.delete(self._vectors, best_i, axis=0)
         self._uid_index = {it["uid"]: i for i, it in enumerate(self._items)}
 
+    def remove_exemplars(self, uids: set[str]) -> int:
+        """Drop exemplars by uid. Masses are not touched: call rebuild_masses after."""
+        keep = [i for i, it in enumerate(self._items) if it["uid"] not in uids]
+        removed = len(self._items) - len(keep)
+        if removed:
+            self._items = [self._items[i] for i in keep]
+            self._vectors = self._vectors[keep] if keep else np.zeros((0, self.dim), dtype=np.float32)
+            self._uid_index = {it["uid"]: i for i, it in enumerate(self._items)}
+        return removed
+
     def strong_exemplars(self) -> list[tuple[int, dict[str, Any]]]:
         return [(i, it) for i, it in enumerate(self._items) if it.get("source") in STRONG_SOURCES]
 
@@ -414,6 +429,20 @@ class UserState:
         if source in STRONG_SOURCES:
             self.rank_mass.add(rank, weight, ts, is_correction=is_corr)
 
+    def add_kind_mass(self, kind: str, rank: int, ts: datetime) -> None:
+        """Rank mass per kind of delivery (bulk, automatic, someone I wrote to…) and in
+        total. Every observation counts 1, whatever its source: it records where this
+        kind of mail ended up, read or ignored, which is what the prior needs."""
+        for key in (f"kind:{kind}", "kind:*"):
+            rm = self.senders.get(key)
+            if rm is None:
+                rm = self.senders[key] = RankMass(self.N)
+            rm.add(rank, 1.0, ts)
+
+    def kind_mass(self, kind: str, now: datetime) -> np.ndarray | None:
+        rm = self.senders.get(f"kind:{kind}")
+        return None if rm is None else rm.at(now)
+
     def sender_mass(self, from_addr: str, now: datetime) -> np.ndarray | None:
         rm = self.senders.get(f"addr:{from_addr}")
         return None if rm is None else rm.at(now)
@@ -429,17 +458,22 @@ class UserState:
             self.replied_to[from_addr] = int(self.replied_to.get(from_addr) or 0) + 1
 
     def rebuild_masses(self) -> None:
-        """Rebuild sender/domain/global masses from the exemplars (after remap)."""
+        """Rebuild sender/domain/kind/global masses from the exemplars (after remap or repair)."""
         self.senders = {}
         self.rank_mass = RankMass(self.N)
         for item in sorted(self._items, key=lambda it: it["ts"]):
+            when = _parse_ts(item["ts"])
             self.add_rank_mass(
                 item["from_addr"],
                 int(item["rank"]),
                 float(item.get("weight") or 0.0),
-                _parse_ts(item["ts"]),
+                when,
                 source=item.get("source") or "corr",
             )
+            if item.get("s") and item.get("r"):
+                self.add_kind_mass(
+                    delivery_kind(np.asarray(item["s"]), np.asarray(item["r"])), int(item["rank"]), when
+                )
 
     def remap_to_n(self, N_new: int) -> None:
         old = [int(it["rank"]) for it in self._items]

@@ -115,20 +115,12 @@ def _runtime(args, *, with_adapter: bool = True, encoder=None):
     mailbox = load_mailbox_config(args.config)
     if encoder is None:
         encoder = resolve_encoder(args.encoder)
-    user_root = Path(args.data) / "users" / mailbox.user_id
-    box_root = Path(args.data) / "mailboxes" / mailbox.mailbox_id
-    state = UserState(
-        user_root,
-        user_id=mailbox.user_id,
-        N=mailbox.N,
-        order=mailbox.order,
-        profile=mailbox.profile,
-        encoder_name=encoder.name,
-    )
-    registry = Registry(box_root / "pred.sqlite")
+    from neuraec.cycle import build_classifier
     from neuraec.prior_net import default_prior_path, load_accepted
 
-    clf = Classifier(mailbox, state, encoder, registry, prior_net=load_accepted(default_prior_path()))
+    clf = build_classifier(
+        mailbox, encoder, Path(args.data), prior_net=load_accepted(default_prior_path()), say=_say
+    )
     adapter = _open_adapter(mailbox, args.adapter, config_path=Path(args.config)) if with_adapter else None
     return mailbox, adapter, clf
 
@@ -226,7 +218,7 @@ def cmd_predict(args, encoder=None) -> int:
 
     mailbox, adapter, clf = _runtime(args, encoder=encoder)
     with adapter:
-        out = predict_unseen(mailbox, adapter, clf)
+        out = predict_unseen(mailbox, adapter, clf, on_error=lambda message: print(message, file=sys.stderr))
         moves = observe_moves(mailbox, adapter, clf)
     write_notify_queue(mailbox, out, args.data)
     print(f"labeled: {len(out)}")
@@ -478,6 +470,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("crosslingual", help="§10.5 test when MiniLM and Opus-MT are available")
 
+    rp = sub.add_parser("replay", help="replay a real mailbox's registry with today's code (read-only)")
+    rp.add_argument("--config", type=Path, action="append", required=True, help="mailbox json, repeatable")
+    rp.add_argument("--data", type=Path, required=True)
+
     for name, help_text in (
         ("check", "check host, username and password"),
         ("init", "create priority folders and read Sent"),
@@ -516,6 +512,14 @@ def main(argv: list[str] | None = None) -> int:
     prior.add_argument("--out", type=Path, default=None)
 
     args = parser.parse_args(argv)
+    if args.cmd == "replay":
+        from neuraec.bench.replay import replay_mailbox
+
+        for path in args.config:
+            for line in replay_mailbox(args.data, load_mailbox_config(path)).lines():
+                print(line)
+        return 0
+
     if args.cmd == "crosslingual":
         from neuraec.bench.crosslingual import main as xl_main
 
